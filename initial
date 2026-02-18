@@ -1,0 +1,220 @@
+Direct SharePoint list access, not the Excel export.
+2. Setup: environment variables and dependencies
+Install dependencies
+bash
+pip install msal requests pandas python-dotenv
+Create a .env file
+Create .env in the same folder as the script with:
+text
+TENANT_ID=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+CLIENT_ID=yyyyyyyy-yyyy-yyyy-yyyy-yyyyyyyyyyyy
+CLIENT_SECRET=your_client_secret_here
+
+SP_HOST=collaboration.merck.com
+SITE_PATH=sites/beyondblue
+LIST_TITLE=Modernization Apps
+Your IT / Azure AD admin should provide:
+TENANT_ID
+CLIENT_ID
+CLIENT_SECRET
+They must also grant the app permissions to SharePoint (at least read access to collaboration.merck.com/sites/beyondblue), typically via Sites.Selected or similar.
+3. Python script: pull list + filter critical applications
+Save as pull_modernization_apps_critical.py:
+python
+import os
+import requests
+import msal
+import pandas as pd
+from dotenv import load_dotenv
+
+
+# ---------------- CONFIGURATION ----------------
+load_dotenv()
+
+TENANT_ID = os.getenv("TENANT_ID")
+CLIENT_ID = os.getenv("CLIENT_ID")
+CLIENT_SECRET = os.getenv("CLIENT_SECRET")
+
+SP_HOST = os.getenv("SP_HOST")             # e.g., "collaboration.merck.com"
+SITE_PATH = os.getenv("SITE_PATH")         # e.g., "sites/beyondblue"
+LIST_TITLE = os.getenv("LIST_TITLE")       # e.g., "Modernization Apps"
+
+CRITICALITY_COLUMN = "Criticality"
+CRITICAL_VALUES = ["Core Services", "Mission Critical", "Business Critical"]
+# ------------------------------------------------
+
+
+def get_access_token():
+    """
+    Get an app-only access token for SharePoint using client credentials.
+    """
+    if not all([TENANT_ID, CLIENT_ID, CLIENT_SECRET]):
+        raise EnvironmentError("TENANT_ID, CLIENT_ID, or CLIENT_SECRET not set in .env")
+
+    authority = f"https://login.microsoftonline.com/{TENANT_ID}"
+    scope = [f"https://{SP_HOST}/.default"]
+
+    app = msal.ConfidentialClientApplication(
+        CLIENT_ID,
+        authority=authority,
+        client_credential=CLIENT_SECRET,
+    )
+
+    result = app.acquire_token_for_client(scopes=scope)
+
+    if "access_token" not in result:
+        raise Exception(f"Could not obtain access token: {result}")
+
+    return result["access_token"]
+
+
+def get_list_items(access_token):
+    """
+    Pull all items from the SharePoint list.
+    Handles pagination if >5000 items.
+    """
+    base_url = f"https://{SP_HOST}/{SITE_PATH}"
+    endpoint = f"{base_url}/_api/web/lists/GetByTitle('{LIST_TITLE}')/items?$top=5000"
+
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "Accept": "application/json;odata=nometadata",
+    }
+
+    items = []
+    url = endpoint
+
+    while url:
+        resp = requests.get(url, headers=headers)
+        resp.raise_for_status()
+        data = resp.json()
+
+        items.extend(data.get("value", []))
+        url = data.get("@odata.nextLink", None)
+
+    return items
+
+
+def items_to_dataframe(items):
+    """
+    Convert list of SharePoint items (dicts) to pandas DataFrame.
+    """
+    if not items:
+        return pd.DataFrame()
+
+    df = pd.DataFrame(items)
+
+    # Drop some system columns if present (optional)
+    system_cols = [col for col in df.columns if col.startswith("odata.") or col.startswith("_")]
+    df = df.drop(columns=system_cols, errors="ignore")
+
+    return df
+
+
+def filter_critical_applications(df):
+    """
+    Filter DataFrame to only rows where Criticality is in CRITICAL_VALUES.
+    """
+    if CRITICALITY_COLUMN not in df.columns:
+        raise KeyError(
+            f"Column '{CRITICALITY_COLUMN}' not found in list. "
+            f"Available columns: {list(df.columns)}"
+        )
+
+    # Filter for the defined criticality values
+    critical_df = df[df[CRITICALITY_COLUMN].isin(CRITICAL_VALUES)].copy()
+    return critical_df
+
+
+def analyze_critical_applications(df_critical):
+    """
+    Basic initial analysis for critical applications.
+    Adjust/extend as needed.
+    """
+    results = {}
+
+    # 1) Count by criticality
+    results["count_by_criticality"] = df_critical[CRITICALITY_COLUMN].value_counts()
+
+    # 2) Look for a probable application name column
+    name_col = None
+    for possible_name_col in ["ApplicationName", "Title", "AppName", "Name"]:
+        if possible_name_col in df_critical.columns:
+            name_col = possible_name_col
+            break
+
+    if name_col:
+        results["apps_per_criticality"] = (
+            df_critical.groupby([CRITICALITY_COLUMN, name_col])
+            .size()
+            .reset_index(name="Count")
+            .sort_values(["Criticality", "Count"], ascending=[True, False])
+        )
+
+    # 3) Sample rows for inspection
+    results["sample_rows"] = df_critical.head(10)
+
+    return results
+
+
+def main():
+    print("Getting access token...")
+    token = get_access_token()
+
+    print("Pulling list items from SharePoint...")
+    items = get_list_items(token)
+    print(f"Retrieved {len(items)} items from '{LIST_TITLE}'.")
+
+    df = items_to_dataframe(items)
+    print("\nAll columns in the list:")
+    print(list(df.columns))
+
+    print(f"\nFiltering applications with Criticality in {CRITICAL_VALUES}...")
+    df_critical = filter_critical_applications(df)
+    print(f"Number of critical entries: {len(df_critical)}")
+
+    analysis = analyze_critical_applications(df_critical)
+
+    # ---- Print analysis summaries ----
+
+    print("\n=== Count by Criticality ===")
+    print(analysis["count_by_criticality"])
+
+    if "apps_per_criticality" in analysis:
+        print("\n=== Apps per Criticality (top 20) ===")
+        print(analysis["apps_per_criticality"].head(20))
+
+    print("\n=== Sample Critical Rows ===")
+    print(analysis["sample_rows"])
+
+    # ---- Save to CSV for further work in Excel/Power BI ----
+    output_dir = "output"
+    os.makedirs(output_dir, exist_ok=True)
+
+    all_path = os.path.join(output_dir, "modernization_apps_all.csv")
+    critical_path = os.path.join(output_dir, "modernization_apps_critical.csv")
+
+    df.to_csv(all_path, index=False)
+    df_critical.to_csv(critical_path, index=False)
+
+    print(f"\nSaved full data to: {all_path}")
+    print(f"Saved critical data to: {critical_path}")
+
+
+if __name__ == "__main__":
+    main()
+	
+4. How to run this on a recurring basis
+Once the app registration and .env are set:
+Test manually:
+bash
+python pull_modernization_apps_critical.py
+Then schedule:
+On Windows: Task Scheduler calling the same command daily/weekly.
+On a Linux server: cron job.
+In Azure: Function, Automation, or Logic App that runs this code.
+5. Optional: verify column names once
+The script prints All columns in the list: on first run. If your application name or other fields have specific names you care about, you can:
+Share those column names (sanitized if needed), and
+I can extend the analyze_critical_applications function to compute exactly the metrics you want (e.g., counts per business unit, per owner, per technology stack, etc.).
+If you’d like, next step I can help you design the specific “initial analysis” outputs (tables or metrics) you want to generate from the critical applications subset.
